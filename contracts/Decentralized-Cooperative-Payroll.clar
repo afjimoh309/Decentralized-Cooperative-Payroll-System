@@ -1,0 +1,251 @@
+(define-constant CONTRACT_OWNER tx-sender)
+(define-constant ERR_UNAUTHORIZED (err u100))
+(define-constant ERR_EMPLOYEE_NOT_FOUND (err u101))
+(define-constant ERR_EMPLOYEE_EXISTS (err u102))
+(define-constant ERR_INSUFFICIENT_FUNDS (err u103))
+(define-constant ERR_PAYROLL_NOT_DUE (err u104))
+(define-constant ERR_INVALID_AMOUNT (err u105))
+(define-constant ERR_PAYROLL_ALREADY_PROCESSED (err u106))
+
+(define-data-var payroll-cycle uint u144)
+(define-data-var last-payroll-block uint u0)
+(define-data-var total-employees uint u0)
+
+(define-map employees
+    { employee: principal }
+    {
+        salary: uint,
+        position: (string-ascii 50),
+        active: bool,
+        last-paid-block: uint,
+        total-earned: uint
+    }
+)
+
+(define-map payroll-history
+    { block-height: uint, employee: principal }
+    {
+        amount: uint,
+        timestamp: uint
+    }
+)
+
+(define-fungible-token cooperative-token)
+
+(define-public (initialize-payroll (cycle uint))
+    (begin
+        (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+        (var-set payroll-cycle cycle)
+        (var-set last-payroll-block stacks-block-height)
+        (ok true)
+    )
+)
+
+(define-public (add-employee (employee principal) (salary uint) (position (string-ascii 50)))
+    (begin
+        (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+        (asserts! (> salary u0) ERR_INVALID_AMOUNT)
+        (asserts! (is-none (map-get? employees { employee: employee })) ERR_EMPLOYEE_EXISTS)
+        (map-set employees
+            { employee: employee }
+            {
+                salary: salary,
+                position: position,
+                active: true,
+                last-paid-block: stacks-block-height,
+                total-earned: u0
+            }
+        )
+        (var-set total-employees (+ (var-get total-employees) u1))
+        (ok true)
+    )
+)
+
+(define-public (update-employee-salary (employee principal) (new-salary uint))
+    (begin
+        (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+        (asserts! (> new-salary u0) ERR_INVALID_AMOUNT)
+        (match (map-get? employees { employee: employee })
+            employee-data
+            (begin
+                (map-set employees
+                    { employee: employee }
+                    (merge employee-data { salary: new-salary })
+                )
+                (ok true)
+            )
+            ERR_EMPLOYEE_NOT_FOUND
+        )
+    )
+)
+
+(define-public (deactivate-employee (employee principal))
+    (begin
+        (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+        (match (map-get? employees { employee: employee })
+            employee-data
+            (begin
+                (map-set employees
+                    { employee: employee }
+                    (merge employee-data { active: false })
+                )
+                (var-set total-employees (- (var-get total-employees) u1))
+                (ok true)
+            )
+            ERR_EMPLOYEE_NOT_FOUND
+        )
+    )
+)
+
+(define-public (fund-payroll (amount uint))
+    (begin
+        (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+        (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+        (ft-mint? cooperative-token amount CONTRACT_OWNER)
+    )
+)
+
+(define-public (process-payroll (employee principal))
+    (begin
+        (asserts! (is-payroll-due) ERR_PAYROLL_NOT_DUE)
+        (match (map-get? employees { employee: employee })
+            employee-data
+            (begin
+                (asserts! (get active employee-data) ERR_EMPLOYEE_NOT_FOUND)
+                (asserts! (< (get last-paid-block employee-data) (- stacks-block-height (var-get payroll-cycle))) ERR_PAYROLL_ALREADY_PROCESSED)
+                (let ((salary (get salary employee-data)))
+                    (try! (ft-transfer? cooperative-token salary CONTRACT_OWNER employee))
+                    (map-set employees
+                        { employee: employee }
+                        (merge employee-data {
+                            last-paid-block: stacks-block-height,
+                            total-earned: (+ (get total-earned employee-data) salary)
+                        })
+                    )
+                    (map-set payroll-history
+                        { block-height: stacks-block-height, employee: employee }
+                        {
+                            amount: salary,
+                            timestamp: stacks-block-height
+                        }
+                    )
+                    (ok salary)
+                )
+            )
+            ERR_EMPLOYEE_NOT_FOUND
+        )
+    )
+)
+
+(define-public (batch-process-payroll (employees-list (list 50 principal)))
+    (begin
+        (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+        (asserts! (is-payroll-due) ERR_PAYROLL_NOT_DUE)
+        (var-set last-payroll-block stacks-block-height)
+        (ok (map process-single-payroll employees-list))
+    )
+)
+
+(define-private (process-single-payroll (employee principal))
+    (match (map-get? employees { employee: employee })
+        employee-data
+        (if (and (get active employee-data) 
+                 (< (get last-paid-block employee-data) (- stacks-block-height (var-get payroll-cycle))))
+            (let ((salary (get salary employee-data)))
+                (match (ft-transfer? cooperative-token salary CONTRACT_OWNER employee)
+                    success
+                    (begin
+                        (map-set employees
+                            { employee: employee }
+                            (merge employee-data {
+                                last-paid-block: stacks-block-height,
+                                total-earned: (+ (get total-earned employee-data) salary)
+                            })
+                        )
+                        (map-set payroll-history
+                            { block-height: stacks-block-height, employee: employee }
+                            {
+                                amount: salary,
+                                timestamp: stacks-block-height
+                            }
+                        )
+                        salary
+                    )
+                    error u0
+                )
+            )
+            u0
+        )
+        u0
+    )
+)
+
+(define-public (claim-salary)
+    (match (map-get? employees { employee: tx-sender })
+        employee-data
+        (begin
+            (asserts! (get active employee-data) ERR_EMPLOYEE_NOT_FOUND)
+            (asserts! (>= (- stacks-block-height (get last-paid-block employee-data)) (var-get payroll-cycle)) ERR_PAYROLL_NOT_DUE)
+            (let ((salary (get salary employee-data)))
+                (try! (ft-transfer? cooperative-token salary CONTRACT_OWNER tx-sender))
+                (map-set employees
+                    { employee: tx-sender }
+                    (merge employee-data {
+                        last-paid-block: stacks-block-height,
+                        total-earned: (+ (get total-earned employee-data) salary)
+                    })
+                )
+                (map-set payroll-history
+                    { block-height: stacks-block-height, employee: tx-sender }
+                    {
+                        amount: salary,
+                        timestamp: stacks-block-height
+                    }
+                )
+                (ok salary)
+            )
+        )
+        ERR_EMPLOYEE_NOT_FOUND
+    )
+)
+
+(define-read-only (get-employee-info (employee principal))
+    (map-get? employees { employee: employee })
+)
+
+(define-read-only (get-payroll-history (payment-block uint) (employee principal))
+    (map-get? payroll-history { block-height: payment-block, employee: employee })
+)
+
+(define-read-only (get-contract-balance)
+    (ft-get-balance cooperative-token CONTRACT_OWNER)
+)
+
+(define-read-only (get-employee-balance (employee principal))
+    (ft-get-balance cooperative-token employee)
+)
+
+(define-read-only (is-payroll-due)
+    (>= (- stacks-block-height (var-get last-payroll-block)) (var-get payroll-cycle))
+)
+
+(define-read-only (get-payroll-cycle)
+    (var-get payroll-cycle)
+)
+
+(define-read-only (get-total-employees)
+    (var-get total-employees)
+)
+
+(define-read-only (get-last-payroll-block)
+    (var-get last-payroll-block)
+)
+
+(define-read-only (blocks-until-next-payroll)
+    (let ((blocks-since-last (- stacks-block-height (var-get last-payroll-block))))
+        (if (>= blocks-since-last (var-get payroll-cycle))
+            u0
+            (- (var-get payroll-cycle) blocks-since-last)
+        )
+    )
+)
