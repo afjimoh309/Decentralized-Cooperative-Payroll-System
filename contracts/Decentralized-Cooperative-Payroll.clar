@@ -11,6 +11,12 @@
 (define-data-var last-payroll-block uint u0)
 (define-data-var total-employees uint u0)
 
+(define-constant ERR_INSUFFICIENT_BONUS_BALANCE (err u107))
+(define-constant ERR_INVALID_BONUS_AMOUNT (err u108))
+(define-constant BONUS_REDEMPTION_RATE u10)
+
+(define-data-var total-bonus-pool uint u0)
+
 (define-map employees
     { employee: principal }
     {
@@ -248,4 +254,70 @@
             (- (var-get payroll-cycle) blocks-since-last)
         )
     )
+)
+
+
+(define-map employee-bonus
+    { employee: principal }
+    {
+        bonus-points: uint,
+        total-bonus-earned: uint,
+        achievements: (list 10 (string-ascii 30))
+    }
+)
+
+(define-public (award-bonus (employee principal) (points uint) (achievement (string-ascii 30)))
+    (begin
+        (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+        (asserts! (> points u0) ERR_INVALID_BONUS_AMOUNT)
+        (asserts! (is-some (map-get? employees { employee: employee })) ERR_EMPLOYEE_NOT_FOUND)
+        (let ((current-bonus (default-to { bonus-points: u0, total-bonus-earned: u0, achievements: (list) } 
+                                         (map-get? employee-bonus { employee: employee }))))
+            (map-set employee-bonus
+                { employee: employee }
+                {
+                    bonus-points: (+ (get bonus-points current-bonus) points),
+                    total-bonus-earned: (get total-bonus-earned current-bonus),
+                    achievements: (unwrap-panic (as-max-len? (append (get achievements current-bonus) achievement) u10))
+                }
+            )
+            (var-set total-bonus-pool (+ (var-get total-bonus-pool) points))
+            (ok points)
+        )
+    )
+)
+
+(define-public (redeem-bonus (points uint))
+    (begin
+        (asserts! (> points u0) ERR_INVALID_BONUS_AMOUNT)
+        (asserts! (is-some (map-get? employees { employee: tx-sender })) ERR_EMPLOYEE_NOT_FOUND)
+        (let ((current-bonus (default-to { bonus-points: u0, total-bonus-earned: u0, achievements: (list) } 
+                                         (map-get? employee-bonus { employee: tx-sender }))))
+            (asserts! (>= (get bonus-points current-bonus) points) ERR_INSUFFICIENT_BONUS_BALANCE)
+            (let ((token-amount (/ points BONUS_REDEMPTION_RATE)))
+                (try! (ft-transfer? cooperative-token token-amount CONTRACT_OWNER tx-sender))
+                (map-set employee-bonus
+                    { employee: tx-sender }
+                    {
+                        bonus-points: (- (get bonus-points current-bonus) points),
+                        total-bonus-earned: (+ (get total-bonus-earned current-bonus) token-amount),
+                        achievements: (get achievements current-bonus)
+                    }
+                )
+                (ok token-amount)
+            )
+        )
+    )
+)
+
+(define-read-only (get-bonus-info (employee principal))
+    (map-get? employee-bonus { employee: employee })
+)
+
+(define-read-only (get-total-bonus-pool)
+    (var-get total-bonus-pool)
+)
+
+(define-read-only (calculate-bonus-redemption (points uint))
+    (/ points BONUS_REDEMPTION_RATE)
 )
