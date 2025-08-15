@@ -17,6 +17,18 @@
 
 (define-data-var total-bonus-pool uint u0)
 
+(define-constant ERR_RESERVE_INSUFFICIENT (err u109))
+(define-constant ERR_EMERGENCY_NOT_TRIGGERED (err u110))
+(define-constant ERR_WITHDRAWAL_TOO_SOON (err u111))
+(define-constant ERR_WITHDRAWAL_LIMIT_EXCEEDED (err u112))
+(define-constant EMERGENCY_THRESHOLD_MONTHS u3)
+(define-constant EMERGENCY_WITHDRAWAL_DELAY u144)
+(define-constant MAX_EMERGENCY_WITHDRAWAL_PERCENT u25)
+
+(define-data-var emergency-fund-balance uint u0)
+(define-data-var last-emergency-withdrawal uint u0)
+(define-data-var emergency-mode-activated bool false)
+
 (define-map employees
     { employee: principal }
     {
@@ -320,4 +332,82 @@
 
 (define-read-only (calculate-bonus-redemption (points uint))
     (/ points BONUS_REDEMPTION_RATE)
+)
+
+
+
+(define-public (deposit-emergency-fund (amount uint))
+    (begin
+        (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+        (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+        (try! (ft-transfer? cooperative-token amount tx-sender (as-contract tx-sender)))
+        (var-set emergency-fund-balance (+ (var-get emergency-fund-balance) amount))
+        (ok amount)
+    )
+)
+
+(define-public (emergency-withdrawal (amount uint))
+    (begin
+        (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+        (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+        (asserts! (var-get emergency-mode-activated) ERR_EMERGENCY_NOT_TRIGGERED)
+        (asserts! (>= (- stacks-block-height (var-get last-emergency-withdrawal)) EMERGENCY_WITHDRAWAL_DELAY) ERR_WITHDRAWAL_TOO_SOON)
+        (let ((max-withdrawal (/ (* (var-get emergency-fund-balance) MAX_EMERGENCY_WITHDRAWAL_PERCENT) u100)))
+            (asserts! (<= amount max-withdrawal) ERR_WITHDRAWAL_LIMIT_EXCEEDED)
+            (asserts! (>= (var-get emergency-fund-balance) amount) ERR_RESERVE_INSUFFICIENT)
+            (try! (as-contract (ft-transfer? cooperative-token amount tx-sender CONTRACT_OWNER)))
+            (var-set emergency-fund-balance (- (var-get emergency-fund-balance) amount))
+            (var-set last-emergency-withdrawal stacks-block-height)
+            (ok amount)
+        )
+    )
+)
+
+(define-public (check-emergency-status)
+    (let ((current-balance (ft-get-balance cooperative-token CONTRACT_OWNER))
+          (monthly-payroll (calculate-monthly-payroll))
+          (required-threshold (* monthly-payroll EMERGENCY_THRESHOLD_MONTHS)))
+        (if (< current-balance required-threshold)
+            (begin
+                (var-set emergency-mode-activated true)
+                (ok true)
+            )
+            (begin
+                (var-set emergency-mode-activated false)
+                (ok false)
+            )
+        )
+    )
+)
+
+(define-private (calculate-monthly-payroll)
+    (let ((cycle-blocks (var-get payroll-cycle))
+          (blocks-per-month u4320))
+        (/ (* (estimate-total-salaries) blocks-per-month) cycle-blocks)
+    )
+)
+
+(define-private (estimate-total-salaries)
+    (* (var-get total-employees) u1000)
+)
+
+(define-read-only (get-emergency-fund-balance)
+    (var-get emergency-fund-balance)
+)
+
+(define-read-only (is-emergency-active)
+    (var-get emergency-mode-activated)
+)
+
+(define-read-only (get-emergency-threshold)
+    (* (calculate-monthly-payroll) EMERGENCY_THRESHOLD_MONTHS)
+)
+
+(define-read-only (blocks-until-next-emergency-withdrawal)
+    (let ((blocks-since (- stacks-block-height (var-get last-emergency-withdrawal))))
+        (if (>= blocks-since EMERGENCY_WITHDRAWAL_DELAY)
+            u0
+            (- EMERGENCY_WITHDRAWAL_DELAY blocks-since)
+        )
+    )
 )
