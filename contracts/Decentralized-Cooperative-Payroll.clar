@@ -25,6 +25,13 @@
 (define-constant EMERGENCY_WITHDRAWAL_DELAY u144)
 (define-constant MAX_EMERGENCY_WITHDRAWAL_PERCENT u25)
 
+(define-constant MIN_LOCK_BLOCKS u144)
+(define-constant MAX_LOCK_BLOCKS u4320)
+(define-constant LOCK_REWARD_PCT u5)
+
+(define-constant ERR_LOCK_EXISTS (err u113))
+(define-constant ERR_NO_ACTIVE_LOCK (err u114))
+
 (define-data-var emergency-fund-balance uint u0)
 (define-data-var last-emergency-withdrawal uint u0)
 (define-data-var emergency-mode-activated bool false)
@@ -409,5 +416,74 @@
             u0
             (- EMERGENCY_WITHDRAWAL_DELAY blocks-since)
         )
+    )
+)
+
+
+(define-map token-locks
+    { employee: principal }
+    {
+        amount: uint,
+        unlock-block: uint,
+        claimed: bool
+    }
+)
+
+(define-public (stake-tokens (amount uint) (lock-period uint))
+    (begin
+        (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+        (asserts! (>= lock-period MIN_LOCK_BLOCKS) ERR_INVALID_AMOUNT)
+        (asserts! (<= lock-period MAX_LOCK_BLOCKS) ERR_INVALID_AMOUNT)
+        (asserts! (is-none (map-get? token-locks { employee: tx-sender })) ERR_LOCK_EXISTS)
+        (try! (ft-transfer? cooperative-token amount tx-sender (as-contract tx-sender)))
+        (map-set token-locks
+            { employee: tx-sender }
+            {
+                amount: amount,
+                unlock-block: (+ stacks-block-height lock-period),
+                claimed: false
+            }
+        )
+        (ok amount)
+    )
+)
+
+(define-public (withdraw-stake)
+    (match (map-get? token-locks { employee: tx-sender })
+        lock
+        (begin
+            (asserts! (not (get claimed lock)) ERR_NO_ACTIVE_LOCK)
+            (asserts! (>= stacks-block-height (get unlock-block lock)) ERR_WITHDRAWAL_TOO_SOON)
+            (let ((principal-amount (get amount lock))
+                  (reward (/ (* (get amount lock) LOCK_REWARD_PCT) u100))
+                  (total-payout (+ (get amount lock) (/ (* (get amount lock) LOCK_REWARD_PCT) u100))))
+                (try! (as-contract (ft-transfer? cooperative-token total-payout tx-sender tx-sender)))
+                (map-set token-locks
+                    { employee: tx-sender }
+                    (merge lock { claimed: true })
+                )
+                (ok total-payout)
+            )
+        )
+        ERR_NO_ACTIVE_LOCK
+    )
+)
+
+(define-read-only (get-lock-info (employee principal))
+    (map-get? token-locks { employee: employee })
+)
+
+(define-read-only (calculate-stake-reward (amount uint))
+    (/ (* amount LOCK_REWARD_PCT) u100)
+)
+
+(define-read-only (blocks-until-unlock (employee principal))
+    (match (map-get? token-locks { employee: employee })
+        lock
+        (if (>= stacks-block-height (get unlock-block lock))
+            u0
+            (- (get unlock-block lock) stacks-block-height)
+        )
+        u0
     )
 )
