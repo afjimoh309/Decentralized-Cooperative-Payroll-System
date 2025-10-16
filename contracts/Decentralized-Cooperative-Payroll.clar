@@ -15,6 +15,14 @@
 (define-constant ERR_INVALID_BONUS_AMOUNT (err u108))
 (define-constant BONUS_REDEMPTION_RATE u10)
 
+(define-constant ERR_PROPOSAL_NOT_FOUND (err u115))
+(define-constant ERR_VOTING_CLOSED (err u116))
+(define-constant ERR_ALREADY_VOTED (err u117))
+(define-constant VOTING_PERIOD u1008)
+(define-constant TENURE_MULTIPLIER u100)
+
+(define-data-var proposal-nonce uint u0)
+
 (define-data-var total-bonus-pool uint u0)
 
 (define-constant ERR_RESERVE_INSUFFICIENT (err u109))
@@ -486,4 +494,99 @@
         )
         u0
     )
+)
+
+(define-map governance-proposals
+    { proposal-id: uint }
+    {
+        proposer: principal,
+        description: (string-ascii 100),
+        start-block: uint,
+        end-block: uint,
+        votes-for: uint,
+        votes-against: uint,
+        executed: bool
+    }
+)
+
+(define-map voter-records
+    { proposal-id: uint, voter: principal }
+    { vote-weight: uint, vote-for: bool }
+)
+
+(define-public (create-proposal (description (string-ascii 100)))
+    (let ((proposal-id (var-get proposal-nonce)))
+        (asserts! (is-some (map-get? employees { employee: tx-sender })) ERR_EMPLOYEE_NOT_FOUND)
+        (map-set governance-proposals
+            { proposal-id: proposal-id }
+            {
+                proposer: tx-sender,
+                description: description,
+                start-block: stacks-block-height,
+                end-block: (+ stacks-block-height VOTING_PERIOD),
+                votes-for: u0,
+                votes-against: u0,
+                executed: false
+            }
+        )
+        (var-set proposal-nonce (+ proposal-id u1))
+        (ok proposal-id)
+    )
+)
+
+(define-public (cast-vote (proposal-id uint) (vote-for bool))
+    (match (map-get? governance-proposals { proposal-id: proposal-id })
+        proposal
+        (match (map-get? employees { employee: tx-sender })
+            employee-data
+            (begin
+                (asserts! (get active employee-data) ERR_EMPLOYEE_NOT_FOUND)
+                (asserts! (<= stacks-block-height (get end-block proposal)) ERR_VOTING_CLOSED)
+                (asserts! (is-none (map-get? voter-records { proposal-id: proposal-id, voter: tx-sender })) ERR_ALREADY_VOTED)
+                (let ((vote-weight (calculate-vote-weight tx-sender)))
+                    (map-set voter-records
+                        { proposal-id: proposal-id, voter: tx-sender }
+                        { vote-weight: vote-weight, vote-for: vote-for }
+                    )
+                    (map-set governance-proposals
+                        { proposal-id: proposal-id }
+                        (merge proposal
+                            (if vote-for
+                                { votes-for: (+ (get votes-for proposal) vote-weight),
+                                  votes-against: (get votes-against proposal) }
+                                { votes-for: (get votes-for proposal),
+                                  votes-against: (+ (get votes-against proposal) vote-weight) }
+                            )
+                        )
+                    )
+                    (ok vote-weight)
+                )
+            )
+            ERR_EMPLOYEE_NOT_FOUND
+        )
+        ERR_PROPOSAL_NOT_FOUND
+    )
+)
+
+(define-private (calculate-vote-weight (employee principal))
+    (match (map-get? employees { employee: employee })
+        employee-data
+        (let ((tenure-blocks (- stacks-block-height (get last-paid-block employee-data)))
+              (salary-weight (get salary employee-data)))
+            (+ salary-weight (/ (* tenure-blocks TENURE_MULTIPLIER) u1000))
+        )
+        u0
+    )
+)
+
+(define-read-only (get-proposal-info (proposal-id uint))
+    (map-get? governance-proposals { proposal-id: proposal-id })
+)
+
+(define-read-only (get-vote-record (proposal-id uint) (voter principal))
+    (map-get? voter-records { proposal-id: proposal-id, voter: voter })
+)
+
+(define-read-only (get-my-voting-power)
+    (calculate-vote-weight tx-sender)
 )
