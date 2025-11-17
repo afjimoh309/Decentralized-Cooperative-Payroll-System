@@ -21,6 +21,10 @@
 (define-constant VOTING_PERIOD u1008)
 (define-constant TENURE_MULTIPLIER u100)
 
+(define-constant ERR_STREAMING_NOT_ENABLED (err u118))
+(define-constant ERR_NO_STREAMED_BALANCE (err u119))
+(define-constant ERR_STREAM_ALREADY_ENABLED (err u120))
+
 (define-data-var proposal-nonce uint u0)
 
 (define-data-var total-bonus-pool uint u0)
@@ -589,4 +593,81 @@
 
 (define-read-only (get-my-voting-power)
     (calculate-vote-weight tx-sender)
+)
+
+
+(define-map salary-streams
+    { employee: principal }
+    {
+        enabled: bool,
+        stream-rate-per-block: uint,
+        last-withdraw-block: uint,
+        total-streamed: uint
+    }
+)
+
+(define-public (enable-streaming)
+    (match (map-get? employees { employee: tx-sender })
+        employee-data
+        (begin
+            (asserts! (get active employee-data) ERR_EMPLOYEE_NOT_FOUND)
+            (asserts! (is-none (map-get? salary-streams { employee: tx-sender })) ERR_STREAM_ALREADY_ENABLED)
+            (let ((salary (get salary employee-data))
+                  (cycle (var-get payroll-cycle)))
+                (map-set salary-streams
+                    { employee: tx-sender }
+                    {
+                        enabled: true,
+                        stream-rate-per-block: (/ salary cycle),
+                        last-withdraw-block: stacks-block-height,
+                        total-streamed: u0
+                    }
+                )
+                (ok true)
+            )
+        )
+        ERR_EMPLOYEE_NOT_FOUND
+    )
+)
+
+(define-public (withdraw-streamed)
+    (match (map-get? salary-streams { employee: tx-sender })
+        stream
+        (begin
+            (asserts! (get enabled stream) ERR_STREAMING_NOT_ENABLED)
+            (let ((streamed-amount (get-streamed-balance tx-sender)))
+                (asserts! (> streamed-amount u0) ERR_NO_STREAMED_BALANCE)
+                (try! (ft-transfer? cooperative-token streamed-amount CONTRACT_OWNER tx-sender))
+                (map-set salary-streams
+                    { employee: tx-sender }
+                    {
+                        enabled: (get enabled stream),
+                        stream-rate-per-block: (get stream-rate-per-block stream),
+                        last-withdraw-block: stacks-block-height,
+                        total-streamed: (+ (get total-streamed stream) streamed-amount)
+                    }
+                )
+                (ok streamed-amount)
+            )
+        )
+        ERR_STREAMING_NOT_ENABLED
+    )
+)
+
+(define-read-only (get-streamed-balance (employee principal))
+    (match (map-get? salary-streams { employee: employee })
+        stream
+        (if (get enabled stream)
+            (let ((blocks-elapsed (- stacks-block-height (get last-withdraw-block stream)))
+                  (rate (get stream-rate-per-block stream)))
+                (* blocks-elapsed rate)
+            )
+            u0
+        )
+        u0
+    )
+)
+
+(define-read-only (get-stream-info (employee principal))
+    (map-get? salary-streams { employee: employee })
 )
